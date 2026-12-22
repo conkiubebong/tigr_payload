@@ -15,7 +15,7 @@ Read Android OTA `payload.bin` files (update_engine, major version 2) and extrac
 | `payload_partition_image(p, data, name, source=[], verify=True)` | raw image of a partition from an in-memory payload |
 | `payload_summary(p) -> str` | one line per partition: name, size, operation count, sha256 |
 | `op_output(op, data, block_size, verify)` | bytes written by a REPLACE / REPLACE_BZ / REPLACE_XZ operation |
-| `PbReader` | protobuf reader: `next()`, `varint()`, `bytes_()`, `text()`, `sub()`, `skip()` |
+| `PbReader` | protobuf reader: `next()`, `varint()`, `bytes_()`, `text()`, `skip()`, and `pb_sub(r)` for a nested message |
 | `payload.bzip2.bzip2_decompress(data)` | bzip2 (CRC checked) |
 | `payload.lzma.xz_decompress(data)` / `lzma2_decompress` | .xz (LZMA2, CRC32/CRC64 checked) |
 | `payload.sha256.Sha256`, `sha256_bytes`, `sha256_hex` | SHA-256 |

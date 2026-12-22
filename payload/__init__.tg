@@ -148,10 +148,6 @@ class PbReader:
             i += 1
         return out
 
-    def sub(self) -> "PbReader":
-        sp: list[int] = self.span()
-        return PbReader(self.data, sp[0], sp[1])
-
     def skip(self) -> None:
         w: int = self.wire
         if w == 0:
@@ -168,6 +164,12 @@ class PbReader:
             self.pos += 4
         else:
             raise ValueError("payload: unsupported protobuf wire type " + str(w))
+
+
+def pb_sub(r: PbReader) -> PbReader:
+    """Reader over the length-delimited field just read from ."""
+    sp: list[int] = r.span()
+    return PbReader(r.data, sp[0], sp[1])
 
 
 def _need_varint(r: PbReader) -> int:
@@ -339,10 +341,10 @@ def _parse_op(r: PbReader) -> InstallOp:
             o.data_length = _need_varint(r)
         elif r.field == 4:
             _need_len(r)
-            o.src_extents.append(_parse_extent(r.sub()))
+            o.src_extents.append(_parse_extent(pb_sub(r)))
         elif r.field == 6:
             _need_len(r)
-            o.dst_extents.append(_parse_extent(r.sub()))
+            o.dst_extents.append(_parse_extent(pb_sub(r)))
         elif r.field == 8:
             _need_len(r)
             o.data_sha256 = r.bytes_()
@@ -377,18 +379,18 @@ def _parse_partition(r: PbReader) -> PartitionUpdate:
         elif r.field == 6:
             _need_len(r)
             a: list[list[int]] = [[0], []]
-            _parse_info(r.sub(), a)
+            _parse_info(pb_sub(r), a)
             u.old_size = a[0][0]
             u.old_hash = a[1]
         elif r.field == 7:
             _need_len(r)
             b: list[list[int]] = [[0], []]
-            _parse_info(r.sub(), b)
+            _parse_info(pb_sub(r), b)
             u.new_size = b[0][0]
             u.new_hash = b[1]
         elif r.field == 8:
             _need_len(r)
-            u.ops.append(_parse_op(r.sub()))
+            u.ops.append(_parse_op(pb_sub(r)))
         elif r.field == 17:
             _need_len(r)
             u.version = r.text()
@@ -419,7 +421,7 @@ def _parse_dynamic(r: PbReader, p: Payload) -> None:
     while r.next():
         if r.field == 1:
             _need_len(r)
-            p.groups.append(_parse_group(r.sub()))
+            p.groups.append(_parse_group(pb_sub(r)))
         elif r.field == 2:
             p.snapshot_enabled = _need_varint(r) != 0
         elif r.field == 3:
@@ -449,12 +451,12 @@ def payload_parse_manifest(p: Payload, data: list[int], start: int) -> None:
             p.minor_version = _need_varint(r)
         elif r.field == 13:
             _need_len(r)
-            p.partitions.append(_parse_partition(r.sub()))
+            p.partitions.append(_parse_partition(pb_sub(r)))
         elif r.field == 14:
             p.max_timestamp = _need_varint(r)
         elif r.field == 15:
             _need_len(r)
-            _parse_dynamic(r.sub(), p)
+            _parse_dynamic(pb_sub(r), p)
         elif r.field == 16:
             p.partial_update = _need_varint(r) != 0
         elif r.field == 18:
