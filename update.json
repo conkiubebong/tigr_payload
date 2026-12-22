@@ -4,11 +4,36 @@
   "summary": "Read Android OTA payload.bin (also inside an OTA zip) and extract partition images: protobuf manifest reader, REPLACE/REPLACE_BZ/REPLACE_XZ/ZERO/DISCARD operations with built-in bzip2, LZMA2/xz and SHA-256, SOURCE_COPY with a source image, progress callback.",
   "domain": "android-device",
   "use_when": "Unpack the partitions (boot, system, vendor, super parts) of an Android A/B full OTA payload.bin or OTA zip; the raw images can then go to tigr_sparse_img or tigr_bootimg.",
-  "keywords": ["payload", "payload.bin", "ota", "update_engine", "CrAU", "protobuf", "bzip2", "xz", "lzma2", "sha256", "android", "rom"],
-  "latest": "",
-  "versions": {},
+  "keywords": [
+    "payload",
+    "payload.bin",
+    "ota",
+    "update_engine",
+    "CrAU",
+    "protobuf",
+    "bzip2",
+    "xz",
+    "lzma2",
+    "sha256",
+    "android",
+    "rom"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_payload/releases/download/v0.1.0/tigr_payload-v0.1.0.zip",
+      "sha256": "fabac6644e2209c053e2893b20b97a1df8a31086a45d52ef903cf09ce50ce5f7",
+      "date": "2026-12-22",
+      "dependencies": {
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
   "imports": [
     "payload"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
