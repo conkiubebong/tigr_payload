@@ -1,0 +1,14 @@
+{
+  "name": "tigr_payload",
+  "description": "Android OTA payload.bin (CrAU v2) parser and partition extractor, in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "payload"
+  ],
+  "verified_targets": []
+}
