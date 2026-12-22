@@ -1,0 +1,79 @@
+"""Test helper: encodes protobuf messages and assembles synthetic payloads."""
+
+from payload.sha256 import sha256_bytes
+
+
+def pb_varint(v: int) -> list[int]:
+    out: list[int] = []
+    x: int = v
+    while x >= 128:
+        out.append((x & 127) | 128)
+        x = x >> 7
+    out.append(x)
+    return out
+
+
+def pb_u(field: int, v: int) -> list[int]:
+    return pb_varint(field << 3) + pb_varint(v)
+
+
+def pb_b(field: int, data: list[int]) -> list[int]:
+    return pb_varint((field << 3) | 2) + pb_varint(len(data)) + data
+
+
+def pb_s(field: int, s: str) -> list[int]:
+    d: list[int] = []
+    for ch in s:
+        d.append(ord(ch))
+    return pb_b(field, d)
+
+
+def ext_msg(start: int, num: int) -> list[int]:
+    return pb_u(1, start) + pb_u(2, num)
+
+
+def op_msg(kind: int, offset: int, length: int, srcs: list[list[int]], dsts: list[list[int]], hash: list[int]) -> list[int]:
+    out: list[int] = pb_u(1, kind)
+    if length > 0:
+        out = out + pb_u(2, offset) + pb_u(3, length)
+    for s in srcs:
+        out = out + pb_b(4, ext_msg(s[0], s[1]))
+    for d in dsts:
+        out = out + pb_b(6, ext_msg(d[0], d[1]))
+    if len(hash) > 0:
+        out = out + pb_b(8, hash)
+    return out
+
+
+def part_msg(name: str, size: int, hash: list[int], ops: list[list[int]]) -> list[int]:
+    out: list[int] = pb_s(1, name)
+    if size > 0:
+        info: list[int] = pb_u(1, size)
+        if len(hash) > 0:
+            info = info + pb_b(2, hash)
+        out = out + pb_b(7, info)
+    for o in ops:
+        out = out + pb_b(8, o)
+    return out
+
+
+def be(v: int, n: int) -> list[int]:
+    out: list[int] = []
+    k: int = n - 1
+    while k >= 0:
+        out.append((v >> (k * 8)) & 255)
+        k -= 1
+    return out
+
+
+def payload_bytes(block_size: int, parts: list[list[int]], blob: list[int], sig: list[int] = []) -> list[int]:
+    """Header + manifest (block size, partitions, minor version, timestamp, a
+    dynamic partition group) + metadata signature bytes + blob."""
+    man: list[int] = pb_u(3, block_size)
+    for p in parts:
+        man = man + pb_b(13, p)
+    man = man + pb_u(12, 7) + pb_u(14, 1700000000)
+    group: list[int] = pb_s(1, "main") + pb_u(2, 8388608) + pb_s(3, "boot") + pb_s(3, "system")
+    man = man + pb_b(15, pb_b(1, group) + pb_u(2, 1) + pb_u(3, 1))
+    head: list[int] = [67, 114, 65, 85] + be(2, 8) + be(len(man), 8) + be(len(sig), 4)
+    return head + man + sig + blob

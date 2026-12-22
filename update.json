@@ -1,10 +1,10 @@
 {
   "name": "tigr_payload",
   "description": "Android OTA payload.bin (CrAU v2) parser and partition extractor, in pure Tigr.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
+  "summary": "Read Android OTA payload.bin (also inside an OTA zip) and extract partition images: protobuf manifest reader, REPLACE/REPLACE_BZ/REPLACE_XZ/ZERO/DISCARD operations with built-in bzip2, LZMA2/xz and SHA-256, SOURCE_COPY with a source image, progress callback.",
+  "domain": "android-device",
+  "use_when": "Unpack the partitions (boot, system, vendor, super parts) of an Android A/B full OTA payload.bin or OTA zip; the raw images can then go to tigr_sparse_img or tigr_bootimg.",
+  "keywords": ["payload", "payload.bin", "ota", "update_engine", "CrAU", "protobuf", "bzip2", "xz", "lzma2", "sha256", "android", "rom"],
   "latest": "",
   "versions": {},
   "imports": [

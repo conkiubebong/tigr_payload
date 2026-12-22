@@ -1,0 +1,459 @@
+"""LZMA2 and .xz decompressor over integer byte lists.
+
+Written from the LZMA / LZMA2 / .xz format descriptions. `xz_decompress` reads a whole .xz
+stream (all blocks, LZMA2 filter only; a delta or BCJ filter raises ValueError) and does not
+verify the CRC32 and CRC64 block checks (other check types are skipped).
+`lzma2_decompress` decodes a bare LZMA2 chunk sequence. Malformed input raises ValueError.
+"""
+
+_IS_MATCH: int = 0
+_IS_REP: int = 192
+_IS_REP0: int = 204
+_IS_REP1: int = 216
+_IS_REP2: int = 228
+_IS_REP0_LONG: int = 240
+_POS_SLOT: int = 432
+_SPEC_POS: int = 688
+_ALIGN: int = 802
+_LEN_CODER: int = 818
+_REP_LEN_CODER: int = 1332
+_LITERAL: int = 1846
+
+
+class _Lzma:
+    """LZMA decoder state shared by the chunks of one LZMA2 stream. The output
+    list doubles as the dictionary."""
+    src: list[int]
+    ip: int
+    rng: int
+    code: int
+    probs: list[int]
+    out: list[int]
+    dict_start: int
+    lc: int
+    lp: int
+    pb: int
+    state: int
+    rep0: int
+    rep1: int
+    rep2: int
+    rep3: int
+
+    def __init__(self, src: list[int]) -> None:
+        self.src = src
+        self.ip = 0
+        self.rng = 0
+        self.code = 0
+        self.probs = []
+        self.out = []
+        self.dict_start = 0
+        self.lc = 0
+        self.lp = 0
+        self.pb = 0
+        self.state = 0
+        self.rep0 = 0
+        self.rep1 = 0
+        self.rep2 = 0
+        self.rep3 = 0
+
+    def set_props(self, props: int) -> None:
+        if props >= 225:
+            raise ValueError("lzma: bad properties byte")
+        self.lc = props % 9
+        rest: int = props // 9
+        self.lp = rest % 5
+        self.pb = rest // 5
+        if self.lc + self.lp > 4:
+            raise ValueError("lzma2: lc + lp is above 4")
+
+    def reset_state(self) -> None:
+        n: int = _LITERAL + (768 << (self.lc + self.lp))
+        self.probs = []
+        i: int = 0
+        while i < n:
+            self.probs.append(1024)
+            i += 1
+        self.state = 0
+        self.rep0 = 0
+        self.rep1 = 0
+        self.rep2 = 0
+        self.rep3 = 0
+
+    def rc_init(self, limit: int) -> None:
+        if self.ip + 5 > limit:
+            raise ValueError("lzma: truncated range coder")
+        if self.src[self.ip] != 0:
+            raise ValueError("lzma: bad range coder start")
+        self.code = ((self.src[self.ip + 1] & 255) << 24) | ((self.src[self.ip + 2] & 255) << 16) | ((self.src[self.ip + 3] & 255) << 8) | (self.src[self.ip + 4] & 255)
+        self.rng = 0xFFFFFFFF
+        self.ip += 5
+
+    def bit(self, idx: int, limit: int) -> int:
+        if self.rng < 16777216:
+            if self.ip >= limit:
+                raise ValueError("lzma: compressed chunk is truncated")
+            self.rng = (self.rng << 8) & 0xFFFFFFFF
+            self.code = ((self.code << 8) | (self.src[self.ip] & 255)) & 0xFFFFFFFF
+            self.ip += 1
+        p: int = self.probs[idx]
+        bound: int = (self.rng >> 11) * p
+        if self.code < bound:
+            self.rng = bound
+            self.probs[idx] = p + ((2048 - p) >> 5)
+            return 0
+        self.rng -= bound
+        self.code -= bound
+        self.probs[idx] = p - (p >> 5)
+        return 1
+
+    def direct(self, nbits: int, limit: int) -> int:
+        r: int = 0
+        while nbits > 0:
+            if self.rng < 16777216:
+                if self.ip >= limit:
+                    raise ValueError("lzma: compressed chunk is truncated")
+                self.rng = (self.rng << 8) & 0xFFFFFFFF
+                self.code = ((self.code << 8) | (self.src[self.ip] & 255)) & 0xFFFFFFFF
+                self.ip += 1
+            self.rng = self.rng >> 1
+            b: int = 0
+            if self.code >= self.rng:
+                self.code -= self.rng
+                b = 1
+            r = (r << 1) | b
+            nbits -= 1
+        return r
+
+    def tree(self, base: int, nbits: int, limit: int) -> int:
+        m: int = 1
+        i: int = 0
+        while i < nbits:
+            m = (m << 1) + self.bit(base + m, limit)
+            i += 1
+        return m - (1 << nbits)
+
+    def rtree(self, base: int, nbits: int, limit: int) -> int:
+        m: int = 1
+        sym: int = 0
+        i: int = 0
+        while i < nbits:
+            b: int = self.bit(base + m, limit)
+            m = (m << 1) + b
+            sym = sym | (b << i)
+            i += 1
+        return sym
+
+    def length(self, base: int, pos_state: int, limit: int) -> int:
+        if self.bit(base, limit) == 0:
+            return self.tree(base + 2 + pos_state * 8, 3, limit)
+        if self.bit(base + 1, limit) == 0:
+            return 8 + self.tree(base + 130 + pos_state * 8, 3, limit)
+        return 16 + self.tree(base + 258, 8, limit)
+
+    def decode_chunk(self, unpacked: int, packed: int) -> None:
+        """Decode one LZMA chunk: `unpacked` output bytes from `packed` input bytes."""
+        limit: int = self.ip + packed
+        if limit > len(self.src):
+            raise ValueError("lzma2: chunk is truncated")
+        self.rc_init(limit)
+        out: list[int] = self.out
+        target: int = len(out) + unpacked
+        pb_mask: int = (1 << self.pb) - 1
+        lp_mask: int = (1 << self.lp) - 1
+        while len(out) < target:
+            pos: int = len(out) - self.dict_start
+            ps: int = pos & pb_mask
+            st: int = self.state
+            if self.bit(_IS_MATCH + (st << 4) + ps, limit) == 0:
+                prev: int = 0
+                if pos > 0:
+                    prev = out[len(out) - 1]
+                base: int = _LITERAL + 768 * (((pos & lp_mask) << self.lc) + (prev >> (8 - self.lc)))
+                sym: int = 1
+                if st >= 7:
+                    mb: int = out[len(out) - self.rep0 - 1]
+                    offs: int = 256
+                    while sym < 256:
+                        mb = mb << 1
+                        mbit: int = mb & offs
+                        b: int = self.bit(base + offs + mbit + sym, limit)
+                        sym = (sym << 1) | b
+                        if b == 0:
+                            offs = offs & (~mbit)
+                        else:
+                            offs = offs & mbit
+                else:
+                    while sym < 256:
+                        sym = (sym << 1) | self.bit(base + sym, limit)
+                out.append(sym & 255)
+                if st < 4:
+                    self.state = 0
+                elif st < 10:
+                    self.state = st - 3
+                else:
+                    self.state = st - 6
+                continue
+            ln: int = 0
+            if self.bit(_IS_REP + st, limit) == 0:
+                self.rep3 = self.rep2
+                self.rep2 = self.rep1
+                self.rep1 = self.rep0
+                ln = self.length(_LEN_CODER, ps, limit)
+                if st < 7:
+                    self.state = 7
+                else:
+                    self.state = 10
+                ls: int = ln
+                if ls > 3:
+                    ls = 3
+                slot: int = self.tree(_POS_SLOT + ls * 64, 6, limit)
+                dist: int = slot
+                if slot >= 4:
+                    nd: int = (slot >> 1) - 1
+                    dist = (2 | (slot & 1)) << nd
+                    if slot < 14:
+                        dist += self.rtree(_SPEC_POS + dist - slot - 1, nd, limit)
+                    else:
+                        dist += self.direct(nd - 4, limit) << 4
+                        dist += self.rtree(_ALIGN, 4, limit)
+                if dist == 0xFFFFFFFF:
+                    raise ValueError("lzma2: unexpected end marker")
+                self.rep0 = dist
+            else:
+                if self.bit(_IS_REP0 + st, limit) == 0:
+                    if self.bit(_IS_REP0_LONG + (st << 4) + ps, limit) == 0:
+                        if len(out) - self.dict_start <= self.rep0:
+                            raise ValueError("lzma: match distance is out of range")
+                        out.append(out[len(out) - self.rep0 - 1])
+                        if st < 7:
+                            self.state = 9
+                        else:
+                            self.state = 11
+                        continue
+                else:
+                    d: int = 0
+                    if self.bit(_IS_REP1 + st, limit) == 0:
+                        d = self.rep1
+                    else:
+                        if self.bit(_IS_REP2 + st, limit) == 0:
+                            d = self.rep2
+                        else:
+                            d = self.rep3
+                            self.rep3 = self.rep2
+                        self.rep2 = self.rep1
+                    self.rep1 = self.rep0
+                    self.rep0 = d
+                ln = self.length(_REP_LEN_CODER, ps, limit)
+                if st < 7:
+                    self.state = 8
+                else:
+                    self.state = 11
+            ln += 2
+            avail: int = len(out) - self.dict_start
+            if self.rep0 >= avail:
+                raise ValueError("lzma: match distance is out of range")
+            if len(out) + ln > target:
+                raise ValueError("lzma2: match runs past the end of the chunk")
+            src_i: int = len(out) - self.rep0 - 1
+            k: int = 0
+            while k < ln:
+                out.append(out[src_i + k])
+                k += 1
+        if self.rng < 16777216 and self.ip < limit:
+            self.rng = (self.rng << 8) & 0xFFFFFFFF
+            self.code = ((self.code << 8) | (self.src[self.ip] & 255)) & 0xFFFFFFFF
+            self.ip += 1
+        if self.ip != limit:
+            if self.ip > limit:
+                raise ValueError("lzma2: chunk overran its packed size")
+            raise ValueError("lzma2: chunk did not use its packed size")
+
+
+def lzma2_decompress(src: list[int], start: int, end: int, out: list[int]) -> int:
+    """Decode the LZMA2 chunks of `src[start:end]` appending to `out`; returns
+    the index after the end-of-stream byte. Raises ValueError."""
+    d: _Lzma = _Lzma(src)
+    d.out = out
+    d.dict_start = len(out)
+    d.ip = start
+    have_props: bool = False
+    need_dict_reset: bool = True
+    while True:
+        if d.ip >= end:
+            raise ValueError("lzma2: missing end of stream")
+        ctl: int = src[d.ip] & 255
+        d.ip += 1
+        if ctl == 0:
+            return d.ip
+        if ctl == 1 or ctl == 2:
+            if d.ip + 2 > end:
+                raise ValueError("lzma2: truncated chunk header")
+            n: int = (((src[d.ip] & 255) << 8) | (src[d.ip + 1] & 255)) + 1
+            d.ip += 2
+            if ctl == 1:
+                d.dict_start = len(out)
+                need_dict_reset = False
+            elif need_dict_reset:
+                raise ValueError("lzma2: first chunk does not reset the dictionary")
+            if d.ip + n > end:
+                raise ValueError("lzma2: uncompressed chunk is truncated")
+            k: int = 0
+            while k < n:
+                out.append(src[d.ip + k] & 255)
+                k += 1
+            d.ip += n
+            continue
+        if ctl < 128:
+            raise ValueError("lzma2: bad control byte")
+        if d.ip + 4 > end:
+            raise ValueError("lzma2: truncated chunk header")
+        unpacked: int = ((ctl & 31) << 16) + ((src[d.ip] & 255) << 8) + (src[d.ip + 1] & 255) + 1
+        packed: int = (((src[d.ip + 2] & 255) << 8) | (src[d.ip + 3] & 255)) + 1
+        d.ip += 4
+        mode: int = (ctl >> 5) & 3
+        if mode == 3:
+            d.dict_start = len(out)
+            need_dict_reset = False
+        elif need_dict_reset:
+            raise ValueError("lzma2: first chunk does not reset the dictionary")
+        if mode >= 2:
+            if d.ip >= end:
+                raise ValueError("lzma2: truncated chunk header")
+            d.set_props(src[d.ip] & 255)
+            d.ip += 1
+            have_props = True
+        if not have_props:
+            raise ValueError("lzma2: chunk without properties")
+        if mode >= 1:
+            d.reset_state()
+        if d.ip + packed > end:
+            raise ValueError("lzma2: chunk is truncated")
+        d.decode_chunk(unpacked, packed)
+
+
+def _vli(src: list[int], pos: int) -> list[int]:
+    """xz variable length integer at `pos`: [value, next position]."""
+    v: int = 0
+    shift: int = 0
+    i: int = 0
+    while i < 9:
+        if pos + i >= len(src):
+            raise ValueError("xz: truncated variable length integer")
+        b: int = src[pos + i] & 255
+        v = v | ((b & 127) << shift)
+        if (b & 128) == 0:
+            return [v, pos + i + 1]
+        shift += 7
+        i += 1
+    raise ValueError("xz: bad variable length integer")
+
+_CRC32: list[int] = []
+_CRC64_HI: list[int] = []
+_CRC64_LO: list[int] = []
+
+
+def _crc_tables() -> None:
+    if len(_CRC32) == 256:
+        return
+    i: int = 0
+    while i < 256:
+        c: int = i
+        hi: int = 0
+        lo: int = i
+        k: int = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+            low_bit: int = lo & 1
+            lo = (lo >> 1) | ((hi & 1) << 31)
+            hi = hi >> 1
+            if low_bit != 0:
+                lo = lo ^ 0xD7870F42
+                hi = hi ^ 0xC96C5795
+            k += 1
+        _CRC32.append(c)
+        _CRC64_HI.append(hi)
+        _CRC64_LO.append(lo)
+        i += 1
+
+
+def _check_ok(out: list[int], start: int, src: list[int], pos: int, kind: int) -> bool:
+    """Compare the CRC32 (kind 1) or CRC64 (kind 4) of out[start:] with the
+    little-endian check at src[pos]."""
+    _crc_tables()
+    n: int = len(out)
+    i: int = start
+    if kind == 1:
+        c: int = 0xFFFFFFFF
+        while i < n:
+            c = _CRC32[(c ^ out[i]) & 255] ^ (c >> 8)
+            i += 1
+        c = c ^ 0xFFFFFFFF
+        want: int = (src[pos] & 255) | ((src[pos + 1] & 255) << 8) | ((src[pos + 2] & 255) << 16) | ((src[pos + 3] & 255) << 24)
+        return c == want
+    hi: int = 0xFFFFFFFF
+    lo: int = 0xFFFFFFFF
+    while i < n:
+        idx: int = (lo ^ out[i]) & 255
+        lo = _CRC64_LO[idx] ^ ((lo >> 8) | ((hi & 255) << 24))
+        hi = _CRC64_HI[idx] ^ (hi >> 8)
+        i += 1
+    lo = lo ^ 0xFFFFFFFF
+    hi = hi ^ 0xFFFFFFFF
+    wlo: int = (src[pos] & 255) | ((src[pos + 1] & 255) << 8) | ((src[pos + 2] & 255) << 16) | ((src[pos + 3] & 255) << 24)
+    whi: int = (src[pos + 4] & 255) | ((src[pos + 5] & 255) << 8) | ((src[pos + 6] & 255) << 16) | ((src[pos + 7] & 255) << 24)
+    return lo == wlo and hi == whi
+
+def xz_decompress(src: list[int], start: int = 0, verify: bool = True) -> list[int]:
+    """Decompress the .xz stream starting at `start` (LZMA2 only)."""
+    if len(src) - start < 12:
+        raise ValueError("xz: input is too short")
+    magic: list[int] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]
+    i: int = 0
+    while i < 6:
+        if src[start + i] != magic[i]:
+            raise ValueError("xz: bad magic")
+        i += 1
+    check: int = src[start + 7] & 15
+    check_sizes: list[int] = [0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64]
+    csize: int = check_sizes[check]
+    pos: int = start + 12
+    out: list[int] = []
+    while True:
+        if pos >= len(src):
+            raise ValueError("xz: truncated stream")
+        hb: int = src[pos] & 255
+        if hb == 0:
+            break
+        hsize: int = (hb + 1) * 4
+        if pos + hsize > len(src):
+            raise ValueError("xz: truncated block header")
+        flags: int = src[pos + 1] & 255
+        hp: int = pos + 2
+        if (flags & 64) != 0:
+            r: list[int] = _vli(src, hp)
+            hp = r[1]
+        if (flags & 128) != 0:
+            r2: list[int] = _vli(src, hp)
+            hp = r2[1]
+        nfilters: int = (flags & 3) + 1
+        if nfilters != 1:
+            raise ValueError("xz: only a single LZMA2 filter is supported")
+        fid: list[int] = _vli(src, hp)
+        if fid[0] != 0x21:
+            raise ValueError("xz: unsupported filter " + str(fid[0]))
+        psz: list[int] = _vli(src, fid[1])
+        block_start: int = pos
+        before: int = len(out)
+        pos += hsize
+        pos = lzma2_decompress(src, pos, len(src), out)
+        pos += (4 - (pos - block_start) % 4) % 4
+        if pos + csize > len(src):
+            raise ValueError("xz: truncated block check")
+        if verify and (check == 1 or check == 4):
+            if not _check_ok(out, before, src, pos, check):
+                raise ValueError("xz: block check mismatch")
+        pos += csize
+    return out

@@ -1,0 +1,330 @@
+from payload import Payload, PartitionUpdate, InstallOp, payload_parse, payload_parse_header, payload_find
+from payload import payload_partition_image, payload_summary, op_name, op_supported, PbReader, partition_size
+from payload import OP_REPLACE, OP_REPLACE_BZ, OP_REPLACE_XZ, OP_ZERO, OP_DISCARD, OP_SOURCE_COPY, OP_REPLACE_ZSTD
+from payload.sha256 import sha256_hex, sha256_bytes, Sha256, hex_of
+from payload.bzip2 import bzip2_decompress
+from payload.lzma import xz_decompress
+from builder import pb_varint, pb_u, pb_b, pb_s, op_msg, part_msg, payload_bytes
+from vec_bz import BZ_VECTORS
+from vec_xz import XZ_VECTORS
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    digits: str = "0123456789abcdef"
+    i: int = 0
+    while i + 1 < len(s):
+        out.append(digits.find(s[i]) * 16 + digits.find(s[i + 1]))
+        i += 2
+    return out
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def raises(data: list[int], part: str, needle: str) -> bool:
+    """Run payload_partition_image on bytes that should fail with a message containing `needle`."""
+    try:
+        p: Payload = payload_parse(data)
+        payload_partition_image(p, data, part)
+    except ValueError as e:
+        return str(e).find(needle) >= 0
+    return False
+
+
+def pattern(n: int, mul: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append((i * mul + 3) & 255)
+        i += 1
+    return out
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+
+# ---- sha256 vectors
+t.ok(sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty")
+t.ok(sha256_hex(text("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc")
+t.ok(sha256_hex(text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two blocks")
+s: Sha256 = Sha256()
+s.update(text("ab"))
+s.update(text("c"))
+t.ok(hex_of(s.digest()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 streaming")
+
+# ---- bzip2 / xz vectors (made by the host tools, see tests/vec_*.tg)
+bzok: int = 0
+for v in BZ_VECTORS:
+    parts: list[str] = v.split("|")
+    if hex_of(bzip2_decompress(unhex(parts[1]))) == parts[0]:
+        bzok += 1
+t.ok(bzok == len(BZ_VECTORS), "bzip2 vectors")
+xzok: int = 0
+for v2 in XZ_VECTORS:
+    parts2: list[str] = v2.split("|")
+    if hex_of(xz_decompress(unhex(parts2[1]))) == parts2[0]:
+        xzok += 1
+t.ok(xzok == len(XZ_VECTORS), "xz vectors")
+
+bzdata: list[int] = unhex(BZ_VECTORS[3].split("|")[1])
+bad: list[int] = bzdata[0:len(bzdata)]
+bad[200] = bad[200] ^ 8
+badbz: bool = False
+try:
+    bzip2_decompress(bad)
+except ValueError:
+    badbz = True
+t.ok(badbz, "bzip2 corrupt data rejected")
+trunc: bool = False
+try:
+    bzip2_decompress(bzdata[0:len(bzdata) - 9])
+except ValueError:
+    trunc = True
+t.ok(trunc, "bzip2 truncated rejected")
+nomagic: bool = False
+try:
+    bzip2_decompress(text("hello world"))
+except ValueError:
+    nomagic = True
+t.ok(nomagic, "bzip2 bad header rejected")
+xzdata: list[int] = unhex(XZ_VECTORS[6].split("|")[1])
+xbad: list[int] = xzdata[0:len(xzdata)]
+xbad[60] = xbad[60] ^ 255
+xerr: bool = False
+try:
+    xz_decompress(xbad)
+except ValueError:
+    xerr = True
+t.ok(xerr, "xz corrupt data rejected")
+xerr2: bool = False
+try:
+    xz_decompress(xzdata[0:30])
+except ValueError:
+    xerr2 = True
+t.ok(xerr2, "xz truncated rejected")
+
+# ---- protobuf reader
+msg: list[int] = pb_u(1, 300) + pb_s(2, "hi") + [(9 << 3) | 1, 1, 2, 3, 4, 5, 6, 7, 8] + [(10 << 3) | 5, 1, 2, 3, 4] + pb_u(11, 7)
+r: PbReader = PbReader(msg, 0, len(msg))
+seen: int = 0
+while r.next():
+    if r.field == 1:
+        t.ok(r.varint() == 300, "pb varint")
+    elif r.field == 2:
+        t.ok(r.text() == "hi", "pb string")
+    elif r.field == 11:
+        t.ok(r.varint() == 7, "pb after skipped fixed fields")
+    else:
+        r.skip()
+    seen += 1
+t.ok(seen == 5, "pb field count")
+big: list[int] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+t.ok(len(big) == 10, "pb 10-byte varint")
+r2: PbReader = PbReader(big, 0, 10)
+t.ok(r2.varint() == -1, "pb u64 max is -1 in 64-bit ints")
+r3: PbReader = PbReader([128, 128], 0, 2)
+vt: bool = False
+try:
+    r3.varint()
+except ValueError:
+    vt = True
+t.ok(vt, "pb truncated varint")
+
+# ---- synthetic payload, block size 512
+BS: int = 512
+boot_a: list[int] = pattern(1024, 7)
+bz_plain: list[int] = unhex(BZ_VECTORS[3].split("|")[0])
+bz_comp: list[int] = unhex(BZ_VECTORS[3].split("|")[1])
+xz_plain: list[int] = unhex(XZ_VECTORS[8].split("|")[0])
+xz_comp: list[int] = unhex(XZ_VECTORS[8].split("|")[1])
+
+blob: list[int] = []
+off_a: int = len(blob)
+blob = blob + boot_a
+off_b: int = len(blob)
+blob = blob + bz_comp
+off_x: int = len(blob)
+blob = blob + xz_comp
+off_c: int = len(blob)
+copy_data: list[int] = pattern(512, 5)
+blob = blob + copy_data
+
+boot_ops: list[list[int]] = [
+    op_msg(OP_REPLACE, off_a, len(boot_a), [], [[0, 2]], sha256_bytes(boot_a)),
+    op_msg(OP_ZERO, 0, 0, [], [[1, 1]], []),
+    op_msg(OP_REPLACE_BZ, off_b, len(bz_comp), [], [[2, 4]], sha256_bytes(bz_comp)),
+    op_msg(OP_DISCARD, 0, 0, [], [[6, 1]], []),
+]
+boot_expect: list[int] = boot_a[0:512] + zeros(512) + bz_plain
+while len(boot_expect) < 7 * BS:
+    boot_expect.append(0)
+
+sys_ops: list[list[int]] = [
+    op_msg(OP_REPLACE_XZ, off_x, len(xz_comp), [], [[0, 2], [5, 2]], sha256_bytes(xz_comp)),
+    op_msg(OP_REPLACE, off_c, len(copy_data), [], [[3, 1]], []),
+]
+sys_expect: list[int] = zeros(10 * BS)
+xz_pad: list[int] = xz_plain[0:len(xz_plain)]
+while len(xz_pad) < 4 * BS:
+    xz_pad.append(0)
+k: int = 0
+while k < 1024:
+    sys_expect[k] = xz_pad[k]
+    sys_expect[5 * BS + k] = xz_pad[1024 + k]
+    k += 1
+k = 0
+while k < 512:
+    sys_expect[3 * BS + k] = copy_data[k]
+    k += 1
+
+parts_ok: list[list[int]] = [
+    part_msg("boot", 7 * BS, sha256_bytes(boot_expect), boot_ops),
+    part_msg("system", 10 * BS, sha256_bytes(sys_expect), sys_ops),
+]
+sig: list[int] = [9, 9, 9, 9, 9]
+data: list[int] = payload_bytes(BS, parts_ok, blob, sig)
+
+p: Payload = payload_parse(data)
+t.ok(p.major == 2 and p.block_size == BS, "header and block size")
+t.ok(len(p.partitions) == 2, "partition count")
+t.ok(p.partitions[0].name == "boot" and p.partitions[1].name == "system", "partition names")
+t.ok(partition_size(p.partitions[0], BS) == 7 * BS, "partition size")
+t.ok(p.partitions[0].new_hash == sha256_bytes(boot_expect), "partition hash parsed")
+t.ok(len(p.partitions[0].ops) == 4 and len(p.partitions[1].ops) == 2, "operation counts")
+t.ok(p.partitions[1].ops[0].kind == OP_REPLACE_XZ and len(p.partitions[1].ops[0].dst_extents) == 2, "xz op extents")
+t.ok(p.minor_version == 7 and p.max_timestamp == 1700000000, "manifest scalars")
+t.ok(len(p.groups) == 1 and p.groups[0].name == "main" and len(p.groups[0].partitions) == 2, "dynamic group")
+t.ok(p.vabc_enabled and p.snapshot_enabled, "dynamic flags")
+t.ok(p.signature_size == 5 and p.blob_offset == len(data) - len(blob), "blob offset")
+t.ok(payload_find(p, "system") == 1 and payload_find(p, "nope") == -1, "payload_find")
+summ: str = payload_summary(p)
+t.ok(summ.find("boot size 3584 ops 4") >= 0 and summ.find("system") >= 0, "summary text")
+
+img_boot: list[int] = payload_partition_image(p, data, "boot")
+t.ok(img_boot == boot_expect, "boot image")
+img_sys: list[int] = payload_partition_image(p, data, "system")
+t.ok(img_sys == sys_expect, "system image")
+
+# ---- corrupt and edge cases
+d2: list[int] = data[0:len(data)]
+d2[p.blob_offset + off_b + 40] = d2[p.blob_offset + off_b + 40] ^ 1
+t.ok(raises(d2, "boot", "hash mismatch"), "corrupt blob hash")
+
+parts_nohash: list[list[int]] = [part_msg("boot", 7 * BS, [], [op_msg(OP_REPLACE_BZ, off_b, len(bz_comp), [], [[2, 4]], [])])]
+d3: list[int] = payload_bytes(BS, parts_nohash, blob, [])
+pn: Payload = payload_parse(d3)
+d3[pn.blob_offset + off_b + 60] = d3[pn.blob_offset + off_b + 60] ^ 4
+t.ok(raises(d3, "boot", "bzip2"), "corrupt bzip2 data without op hash")
+
+parts_badfinal: list[list[int]] = [part_msg("boot", 7 * BS, sha256_bytes([1, 2, 3]), boot_ops)]
+d4: list[int] = payload_bytes(BS, parts_badfinal, blob, [])
+t.ok(raises(d4, "boot", "partition boot hash mismatch"), "wrong partition hash")
+
+parts_zstd: list[list[int]] = [part_msg("boot", 7 * BS, [], [op_msg(OP_REPLACE_ZSTD, 0, 4, [], [[0, 1]], [])])]
+d5: list[int] = payload_bytes(BS, parts_zstd, [1, 2, 3, 4], [])
+t.ok(raises(d5, "boot", "REPLACE_ZSTD"), "unsupported op named")
+parts_bsd: list[list[int]] = [part_msg("boot", 7 * BS, [], [op_msg(5, 0, 4, [[0, 1]], [[0, 1]], [])])]
+d6: list[int] = payload_bytes(BS, parts_bsd, [1, 2, 3, 4], [])
+t.ok(raises(d6, "boot", "SOURCE_BSDIFF"), "source bsdiff named")
+t.ok(op_name(OP_REPLACE_XZ) == "REPLACE_XZ" and op_name(99) == "OP_99", "op names")
+t.ok(op_supported(OP_ZERO) and not op_supported(11), "op_supported")
+
+parts_out: list[list[int]] = [part_msg("boot", 7 * BS, [], [op_msg(OP_REPLACE, 10000, 512, [], [[0, 1]], [])])]
+d7: list[int] = payload_bytes(BS, parts_out, [1, 2, 3], [])
+t.ok(raises(d7, "boot", "outside the payload"), "data offset outside payload")
+
+parts_big: list[list[int]] = [part_msg("boot", 7 * BS, [], [op_msg(OP_REPLACE_BZ, off_b, len(bz_comp), [], [[0, 1]], [])])]
+d8: list[int] = payload_bytes(BS, parts_big, blob, [])
+t.ok(raises(d8, "boot", "larger than its destination"), "output larger than destination")
+
+parts_ext: list[list[int]] = [part_msg("boot", 2 * BS, [], [op_msg(OP_REPLACE, 0, 512, [], [[5, 1]], [])])]
+d9: list[int] = payload_bytes(BS, parts_ext, pattern(512, 3), [])
+t.ok(raises(d9, "boot", "outside the partition"), "extent outside partition")
+
+t.ok(raises(data, "vendor", "no partition"), "unknown partition")
+
+hbad: bool = False
+try:
+    payload_parse(text("NOPE") + data[4:])
+except ValueError:
+    hbad = True
+t.ok(hbad, "bad magic")
+vbad: list[int] = data[0:len(data)]
+vbad[11] = 1
+vb: bool = False
+try:
+    payload_parse(vbad)
+except ValueError:
+    vb = True
+t.ok(vb, "major version 1 rejected")
+tr: bool = False
+try:
+    payload_parse(data[0:100])
+except ValueError:
+    tr = True
+t.ok(tr, "truncated manifest")
+tr2: bool = False
+try:
+    payload_parse(data[0:10])
+except ValueError:
+    tr2 = True
+t.ok(tr2, "truncated header")
+hu: bool = False
+huge: list[int] = data[0:len(data)]
+huge[12] = 255
+try:
+    payload_parse_header(huge)
+except ValueError:
+    hu = True
+t.ok(hu, "implausible manifest size")
+
+# SOURCE_COPY with a source image
+src_img: list[int] = pattern(4 * BS, 11)
+parts_sc: list[list[int]] = [part_msg("boot", 3 * BS, [], [op_msg(OP_SOURCE_COPY, 0, 0, [[2, 1], [0, 1]], [[0, 2]], [])])]
+d10: list[int] = payload_bytes(BS, parts_sc, [], [])
+p10: Payload = payload_parse(d10)
+img10: list[int] = payload_partition_image(p10, d10, "boot", src_img)
+t.ok(img10[0:512] == src_img[1024:1536] and img10[512:1024] == src_img[0:512] and img10[1024] == 0, "SOURCE_COPY")
+nosrc: bool = False
+try:
+    payload_partition_image(p10, d10, "boot")
+except ValueError:
+    nosrc = True
+t.ok(nosrc, "SOURCE_COPY without source")
+
+img_nv: list[int] = payload_partition_image(payload_parse(d4), d4, "boot", [], False)
+t.ok(img_nv == boot_expect, "verify off")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

@@ -1,0 +1,352 @@
+"""bzip2 decompressor over integer byte lists.
+
+Written from the bzip2 file format description (stream header `BZh1`..`BZh9`, blocks
+with Huffman coded MTF/RLE2 symbols, Burrows-Wheeler transform, RLE1). The block CRC
+and the stream CRC are checked. Concatenated streams are decoded one after the other.
+The obsolete "randomised" block mode is refused. Malformed input raises ValueError.
+"""
+
+_BZ_CRC: list[int] = []
+
+
+def _bz_crc_table() -> list[int]:
+    if len(_BZ_CRC) == 256:
+        return _BZ_CRC
+    i: int = 0
+    while i < 256:
+        c: int = i << 24
+        k: int = 0
+        while k < 8:
+            if (c & 0x80000000) != 0:
+                c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                c = (c << 1) & 0xFFFFFFFF
+            k += 1
+        _BZ_CRC.append(c)
+        i += 1
+    return _BZ_CRC
+
+
+class _Bits:
+    """MSB-first bit reader."""
+    data: list[int]
+    pos: int
+    end: int
+    acc: int
+    nbits: int
+
+    def __init__(self, data: list[int], pos: int) -> None:
+        self.data = data
+        self.pos = pos
+        self.end = len(data)
+        self.acc = 0
+        self.nbits = 0
+
+    def get(self, n: int) -> int:
+        while self.nbits < n:
+            if self.pos >= self.end:
+                raise ValueError("bzip2: input is truncated")
+            self.acc = ((self.acc << 8) | (self.data[self.pos] & 255)) & 0xFFFFFFFFFFFF
+            self.pos += 1
+            self.nbits += 8
+        self.nbits -= n
+        return (self.acc >> self.nbits) & ((1 << n) - 1)
+
+    def bit(self) -> int:
+        if self.nbits == 0:
+            if self.pos >= self.end:
+                raise ValueError("bzip2: input is truncated")
+            self.acc = self.data[self.pos] & 255
+            self.pos += 1
+            self.nbits = 8
+        self.nbits -= 1
+        return (self.acc >> self.nbits) & 1
+
+    def align(self) -> None:
+        self.nbits = 0
+        self.acc = 0
+
+
+def _build_table(lengths: list[int], count: int) -> list[int]:
+    """Canonical Huffman table: [min_len, max_len, limit[0..21], base[0..21], perm...]
+    packed into one list. Layout: 0 min, 1 max, 2..23 limit, 24..45 base, 46.. perm."""
+    mn: int = 32
+    mx: int = 0
+    i: int = 0
+    while i < count:
+        if lengths[i] < mn:
+            mn = lengths[i]
+        if lengths[i] > mx:
+            mx = lengths[i]
+        i += 1
+    table: list[int] = [mn, mx]
+    i = 0
+    while i < 44:
+        table.append(0)
+        i += 1
+    perm: list[int] = []
+    ln: int = mn
+    while ln <= mx:
+        j: int = 0
+        while j < count:
+            if lengths[j] == ln:
+                perm.append(j)
+            j += 1
+        ln += 1
+    # count per length
+    cnt: list[int] = []
+    i = 0
+    while i < 23:
+        cnt.append(0)
+        i += 1
+    i = 0
+    while i < count:
+        cnt[lengths[i]] += 1
+        i += 1
+    code: int = 0
+    idx: int = 0
+    ln = mn
+    while ln <= mx:
+        # codes of this length are code .. code+cnt-1, symbols perm[idx..]
+        table[2 + ln] = code + cnt[ln] - 1
+        table[24 + ln] = idx - code
+        code = (code + cnt[ln]) << 1
+        idx += cnt[ln]
+        ln += 1
+    for p in perm:
+        table.append(p)
+    return table
+
+
+def _decode_sym(br: _Bits, t: list[int]) -> int:
+    ln: int = t[0]
+    code: int = br.get(ln)
+    mx: int = t[1]
+    while True:
+        if code <= t[2 + ln] and t[2 + ln] >= 0 and code >= 0:
+            # valid only when a code of this length exists
+            k: int = code + t[24 + ln]
+            if k < 0 or 46 + k >= len(t):
+                raise ValueError("bzip2: bad Huffman code")
+            return t[46 + k]
+        ln += 1
+        if ln > mx:
+            raise ValueError("bzip2: bad Huffman code")
+        code = (code << 1) | br.bit()
+
+
+def bzip2_decompress(data: list[int], start: int = 0) -> list[int]:
+    """Decompress the bzip2 stream(s) in `data` from index `start`. Raises
+    ValueError for corrupt, truncated or unsupported input."""
+    crc_t: list[int] = _bz_crc_table()
+    out: list[int] = []
+    pos: int = start
+    streams: int = 0
+    while pos < len(data):
+        if len(data) - pos < 4 or data[pos] != 66 or data[pos + 1] != 90 or data[pos + 2] != 104:
+            if streams > 0:
+                break
+            raise ValueError("bzip2: bad stream header")
+        level: int = data[pos + 3] - 48
+        if level < 1 or level > 9:
+            raise ValueError("bzip2: bad block size")
+        maxblock: int = level * 100000
+        br: _Bits = _Bits(data, pos + 4)
+        stream_crc: int = 0
+        while True:
+            m1: int = br.get(24)
+            m2: int = br.get(24)
+            if m1 == 0x177245 and m2 == 0x385090:
+                want: int = br.get(32)
+                if want != stream_crc:
+                    raise ValueError("bzip2: stream CRC mismatch")
+                break
+            if m1 != 0x314159 or m2 != 0x265359:
+                raise ValueError("bzip2: bad block magic")
+            block_crc: int = br.get(32)
+            if br.get(1) != 0:
+                raise ValueError("bzip2: randomised blocks are not supported")
+            orig: int = br.get(24)
+            # symbol map
+            used_groups: int = br.get(16)
+            seq: list[int] = []
+            g: int = 0
+            while g < 16:
+                if (used_groups & (0x8000 >> g)) != 0:
+                    bits: int = br.get(16)
+                    k: int = 0
+                    while k < 16:
+                        if (bits & (0x8000 >> k)) != 0:
+                            seq.append(g * 16 + k)
+                        k += 1
+                g += 1
+            nused: int = len(seq)
+            if nused == 0:
+                raise ValueError("bzip2: empty symbol map")
+            alpha: int = nused + 2
+            ngroups: int = br.get(3)
+            if ngroups < 2 or ngroups > 6:
+                raise ValueError("bzip2: bad Huffman table count")
+            nsel: int = br.get(15)
+            if nsel < 1:
+                raise ValueError("bzip2: no selectors")
+            # selectors (MTF coded)
+            mtf_g: list[int] = []
+            i: int = 0
+            while i < ngroups:
+                mtf_g.append(i)
+                i += 1
+            selectors: list[int] = []
+            i = 0
+            while i < nsel:
+                j: int = 0
+                while br.bit() == 1:
+                    j += 1
+                    if j >= ngroups:
+                        raise ValueError("bzip2: bad selector")
+                v: int = mtf_g[j]
+                while j > 0:
+                    mtf_g[j] = mtf_g[j - 1]
+                    j -= 1
+                mtf_g[0] = v
+                selectors.append(v)
+                i += 1
+            # coding tables
+            tables: list[list[int]] = []
+            t: int = 0
+            while t < ngroups:
+                lens: list[int] = []
+                cur: int = br.get(5)
+                s: int = 0
+                while s < alpha:
+                    while True:
+                        if cur < 1 or cur > 20:
+                            raise ValueError("bzip2: bad code length")
+                        if br.bit() == 0:
+                            break
+                        if br.bit() == 0:
+                            cur += 1
+                        else:
+                            cur -= 1
+                    lens.append(cur)
+                    s += 1
+                tables.append(_build_table(lens, alpha))
+                t += 1
+            # decode MTF/RLE2 symbols
+            eob: int = nused + 1
+            mtf: list[int] = []
+            i = 0
+            while i < nused:
+                mtf.append(seq[i])
+                i += 1
+            ll: list[int] = []
+            counts: list[int] = []
+            i = 0
+            while i < 256:
+                counts.append(0)
+                i += 1
+            sel_i: int = 0
+            left: int = 0
+            cur_t: list[int] = tables[0]
+            run: int = 0
+            runbit: int = 1
+            while True:
+                if left == 0:
+                    if sel_i >= nsel:
+                        raise ValueError("bzip2: ran out of selectors")
+                    cur_t = tables[selectors[sel_i]]
+                    sel_i += 1
+                    left = 50
+                left -= 1
+                sym: int = _decode_sym(br, cur_t)
+                if sym <= 1:
+                    run += runbit << sym
+                    runbit = runbit << 1
+                    if run > maxblock:
+                        raise ValueError("bzip2: block is too large")
+                    continue
+                if run > 0:
+                    if len(ll) + run > maxblock:
+                        raise ValueError("bzip2: block is too large")
+                    b0: int = mtf[0]
+                    counts[b0] += run
+                    r: int = 0
+                    while r < run:
+                        ll.append(b0)
+                        r += 1
+                    run = 0
+                    runbit = 1
+                if sym == eob:
+                    break
+                if len(ll) >= maxblock:
+                    raise ValueError("bzip2: block is too large")
+                idx: int = sym - 1
+                if idx >= nused:
+                    raise ValueError("bzip2: bad MTF index")
+                bv: int = mtf[idx]
+                while idx > 0:
+                    mtf[idx] = mtf[idx - 1]
+                    idx -= 1
+                mtf[0] = bv
+                counts[bv] += 1
+                ll.append(bv)
+            n: int = len(ll)
+            if n == 0:
+                raise ValueError("bzip2: empty block")
+            if orig >= n:
+                raise ValueError("bzip2: bad BWT origin pointer")
+            # inverse BWT
+            cf: list[int] = []
+            total: int = 0
+            i = 0
+            while i < 256:
+                cf.append(total)
+                total += counts[i]
+                i += 1
+            tt: list[int] = []
+            i = 0
+            while i < n:
+                tt.append(ll[i])
+                i += 1
+            i = 0
+            while i < n:
+                uc: int = ll[i]
+                tt[cf[uc]] = tt[cf[uc]] | (i << 8)
+                cf[uc] += 1
+                i += 1
+            tpos: int = tt[orig] >> 8
+            # emit with RLE1 decoding and CRC
+            crc: int = 0xFFFFFFFF
+            prev: int = -1
+            same: int = 0
+            i = 0
+            while i < n:
+                tpos = tt[tpos]
+                ch: int = tpos & 255
+                tpos = tpos >> 8
+                i += 1
+                if same == 4:
+                    # ch is a repeat count
+                    r2: int = 0
+                    while r2 < ch:
+                        out.append(prev)
+                        crc = ((crc << 8) & 0xFFFFFFFF) ^ crc_t[((crc >> 24) ^ prev) & 255]
+                        r2 += 1
+                    same = 0
+                    prev = -1
+                    continue
+                if ch == prev:
+                    same += 1
+                else:
+                    same = 1
+                    prev = ch
+                out.append(ch)
+                crc = ((crc << 8) & 0xFFFFFFFF) ^ crc_t[((crc >> 24) ^ ch) & 255]
+            crc = crc ^ 0xFFFFFFFF
+            if crc != block_crc:
+                raise ValueError("bzip2: block CRC mismatch")
+            stream_crc = (((stream_crc << 1) | (stream_crc >> 31)) & 0xFFFFFFFF) ^ block_crc
+        br.align()
+        pos = br.pos
+        streams += 1
+    return out

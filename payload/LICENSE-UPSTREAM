@@ -1,0 +1,8 @@
+Format definition: AOSP `system/update_engine/update_metadata.proto` (Apache License 2.0, The Android
+Open Source Project) and the Chrome OS update payload layout; the protobuf wire format; FIPS 180-4
+(SHA-256); the bzip2 file format description; the LZMA / LZMA2 specification of the XZ Utils
+documentation and the .xz file format specification (public domain).
+
+This module contains no code from update_engine, bzip2, XZ Utils, liblzma or any other project. It
+is written from the format descriptions and checked against vectors made by the host tools
+(Python bz2/lzma) and hashlib, and against payloads assembled from real Samsung boot images.

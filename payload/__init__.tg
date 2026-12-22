@@ -1,1 +1,675 @@
-# payload: public re-exports for tigr_payload
+"""Android OTA `payload.bin` (Chrome OS update_payload / update_engine, major version 2).
+
+Layout, from AOSP `system/update_engine/update_metadata.proto`:
+header 24 bytes: "CrAU", major version u64 BE (2), manifest size u64 BE, metadata signature
+size u32 BE; then the manifest (protobuf `DeltaArchiveManifest`), the metadata signature, and
+the blob area. Every operation's `data_offset` counts from the start of the blob area.
+
+This file holds the in-memory API: a small protobuf reader, manifest parsing, and the
+execution of full-OTA operations (REPLACE, REPLACE_BZ, REPLACE_XZ, ZERO, DISCARD) plus
+SOURCE_COPY when a source image is given. Data are `list[int]` of byte values.
+`payload.files` does the same for files on disk. Not supported (ValueError naming the
+operation): REPLACE_ZSTD, ZUCCHINI, PUFFDIFF, BROTLI_BSDIFF, SOURCE_BSDIFF, BSDIFF, MOVE,
+LZ4DIFF_*. The payload and metadata signatures are parsed but not verified.
+"""
+
+from payload.sha256 import Sha256, sha256_bytes, hex_of
+from payload.bzip2 import bzip2_decompress
+from payload.lzma import xz_decompress
+
+OP_REPLACE: int = 0
+OP_REPLACE_BZ: int = 1
+OP_MOVE: int = 2
+OP_BSDIFF: int = 3
+OP_SOURCE_COPY: int = 4
+OP_SOURCE_BSDIFF: int = 5
+OP_ZERO: int = 6
+OP_DISCARD: int = 7
+OP_REPLACE_XZ: int = 8
+OP_PUFFDIFF: int = 9
+OP_BROTLI_BSDIFF: int = 10
+OP_ZUCCHINI: int = 11
+OP_LZ4DIFF_BSDIFF: int = 12
+OP_LZ4DIFF_PUFFDIFF: int = 13
+OP_REPLACE_ZSTD: int = 14
+
+PAYLOAD_HEADER_SIZE: int = 24
+MAX_MANIFEST_SIZE: int = 268435456
+
+
+def op_name(kind: int) -> str:
+    """Name of an operation type, as in update_metadata.proto."""
+    if kind == 0:
+        return "REPLACE"
+    if kind == 1:
+        return "REPLACE_BZ"
+    if kind == 2:
+        return "MOVE"
+    if kind == 3:
+        return "BSDIFF"
+    if kind == 4:
+        return "SOURCE_COPY"
+    if kind == 5:
+        return "SOURCE_BSDIFF"
+    if kind == 6:
+        return "ZERO"
+    if kind == 7:
+        return "DISCARD"
+    if kind == 8:
+        return "REPLACE_XZ"
+    if kind == 9:
+        return "PUFFDIFF"
+    if kind == 10:
+        return "BROTLI_BSDIFF"
+    if kind == 11:
+        return "ZUCCHINI"
+    if kind == 12:
+        return "LZ4DIFF_BSDIFF"
+    if kind == 13:
+        return "LZ4DIFF_PUFFDIFF"
+    if kind == 14:
+        return "REPLACE_ZSTD"
+    return "OP_" + str(kind)
+
+
+def op_supported(kind: int) -> bool:
+    """True for the operations this module executes (SOURCE_COPY needs a source image)."""
+    return kind == 0 or kind == 1 or kind == 4 or kind == 6 or kind == 7 or kind == 8
+
+
+# ---------------------------------------------------------------- protobuf reader
+
+class PbReader:
+    """Reader over a protobuf message in `data[pos:end]`. Call `next()`, then
+    read the field named by `field` and `wire` with `varint()`, `bytes_()`
+    (length-delimited) or `skip()`."""
+    data: list[int]
+    pos: int
+    end: int
+    field: int
+    wire: int
+
+    def __init__(self, data: list[int], pos: int, end: int) -> None:
+        self.data = data
+        self.pos = pos
+        self.end = end
+        self.field = 0
+        self.wire = 0
+
+    def varint(self) -> int:
+        v: int = 0
+        shift: int = 0
+        n: int = 0
+        while n < 10:
+            if self.pos >= self.end:
+                raise ValueError("payload: protobuf varint is truncated")
+            b: int = self.data[self.pos] & 255
+            self.pos += 1
+            if shift < 63:
+                v = v | ((b & 127) << shift)
+            elif shift == 63 and (b & 1) == 1:
+                v = v | (-9223372036854775807 - 1)
+            shift += 7
+            n += 1
+            if (b & 128) == 0:
+                return v
+        raise ValueError("payload: protobuf varint is too long")
+
+    def next(self) -> bool:
+        """Read the next field key; False at the end of the message."""
+        if self.pos >= self.end:
+            return False
+        key: int = self.varint()
+        self.field = key >> 3
+        self.wire = key & 7
+        if self.field == 0:
+            raise ValueError("payload: protobuf field number 0")
+        return True
+
+    def span(self) -> list[int]:
+        """For a length-delimited field: [start, end] of its bytes, and skip it."""
+        n: int = self.varint()
+        if n < 0 or self.pos + n > self.end:
+            raise ValueError("payload: protobuf field is truncated")
+        s: int = self.pos
+        self.pos += n
+        return [s, s + n]
+
+    def bytes_(self) -> list[int]:
+        sp: list[int] = self.span()
+        return self.data[sp[0]:sp[1]]
+
+    def text(self) -> str:
+        sp: list[int] = self.span()
+        out: str = ""
+        i: int = sp[0]
+        while i < sp[1]:
+            out += chr(self.data[i] & 255)
+            i += 1
+        return out
+
+    def sub(self) -> "PbReader":
+        sp: list[int] = self.span()
+        return PbReader(self.data, sp[0], sp[1])
+
+    def skip(self) -> None:
+        w: int = self.wire
+        if w == 0:
+            self.varint()
+        elif w == 1:
+            if self.pos + 8 > self.end:
+                raise ValueError("payload: protobuf field is truncated")
+            self.pos += 8
+        elif w == 2:
+            self.span()
+        elif w == 5:
+            if self.pos + 4 > self.end:
+                raise ValueError("payload: protobuf field is truncated")
+            self.pos += 4
+        else:
+            raise ValueError("payload: unsupported protobuf wire type " + str(w))
+
+
+def _need_varint(r: PbReader) -> int:
+    if r.wire != 0:
+        raise ValueError("payload: protobuf field " + str(r.field) + " has the wrong wire type")
+    return r.varint()
+
+
+def _need_len(r: PbReader) -> None:
+    if r.wire != 2:
+        raise ValueError("payload: protobuf field " + str(r.field) + " has the wrong wire type")
+
+
+# ---------------------------------------------------------------- manifest
+
+class Extent:
+    """A run of blocks: `start_block` (-1 means a hole) and `num_blocks`."""
+    start_block: int
+    num_blocks: int
+
+    def __init__(self, start_block: int, num_blocks: int) -> None:
+        self.start_block = start_block
+        self.num_blocks = num_blocks
+
+
+class InstallOp:
+    """One InstallOperation."""
+    kind: int
+    data_offset: int
+    data_length: int
+    src_extents: list[Extent]
+    dst_extents: list[Extent]
+    data_sha256: list[int]
+    src_sha256: list[int]
+
+    def __init__(self) -> None:
+        self.kind = 0
+        self.data_offset = 0
+        self.data_length = 0
+        self.src_extents = []
+        self.dst_extents = []
+        self.data_sha256 = []
+        self.src_sha256 = []
+
+
+class PartitionUpdate:
+    """One PartitionUpdate: name, new image size/hash, and its operations."""
+    name: str
+    ops: list[InstallOp]
+    new_size: int
+    new_hash: list[int]
+    old_size: int
+    old_hash: list[int]
+    version: str
+    filesystem_type: str
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.ops = []
+        self.new_size = 0
+        self.new_hash = []
+        self.old_size = 0
+        self.old_hash = []
+        self.version = ""
+        self.filesystem_type = ""
+
+
+class DynamicGroup:
+    """A dynamic partition group (super partition metadata)."""
+    name: str
+    size: int
+    partitions: list[str]
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.size = 0
+        self.partitions = []
+
+
+class Payload:
+    """Parsed header and manifest. `blob_offset` is where the blob area starts,
+    counted from the start of the payload (not of an enclosing zip)."""
+    major: int
+    manifest_size: int
+    signature_size: int
+    blob_offset: int
+    block_size: int
+    minor_version: int
+    max_timestamp: int
+    partial_update: bool
+    snapshot_enabled: bool
+    vabc_enabled: bool
+    vabc_compression: str
+    security_patch_level: str
+    signatures_offset: int
+    signatures_size: int
+    partitions: list[PartitionUpdate]
+    groups: list[DynamicGroup]
+
+    def __init__(self) -> None:
+        self.major = 2
+        self.manifest_size = 0
+        self.signature_size = 0
+        self.blob_offset = PAYLOAD_HEADER_SIZE
+        self.block_size = 4096
+        self.minor_version = 0
+        self.max_timestamp = 0
+        self.partial_update = False
+        self.snapshot_enabled = False
+        self.vabc_enabled = False
+        self.vabc_compression = ""
+        self.security_patch_level = ""
+        self.signatures_offset = 0
+        self.signatures_size = 0
+        self.partitions = []
+        self.groups = []
+
+
+def _be(data: list[int], pos: int, n: int) -> int:
+    v: int = 0
+    i: int = 0
+    while i < n:
+        v = (v << 8) | (data[pos + i] & 255)
+        i += 1
+    return v
+
+
+def payload_parse_header(data: list[int]) -> Payload:
+    """Parse the 24-byte header (`data` needs at least that many bytes); the
+    result has no partitions yet. Raises ValueError for bad magic/version/sizes."""
+    if len(data) < PAYLOAD_HEADER_SIZE:
+        raise ValueError("payload: header is truncated")
+    if data[0] != 67 or data[1] != 114 or data[2] != 65 or data[3] != 85:
+        raise ValueError("payload: bad magic (not a CrAU payload)")
+    if (data[4] & 128) != 0 or (data[12] & 128) != 0:
+        raise ValueError("payload: header sizes are not plausible")
+    p: Payload = Payload()
+    p.major = _be(data, 4, 8)
+    if p.major != 2:
+        raise ValueError("payload: unsupported major version " + str(p.major))
+    p.manifest_size = _be(data, 12, 8)
+    p.signature_size = _be(data, 20, 4)
+    if p.manifest_size < 0 or p.manifest_size > MAX_MANIFEST_SIZE:
+        raise ValueError("payload: manifest size is not plausible")
+    p.blob_offset = PAYLOAD_HEADER_SIZE + p.manifest_size + p.signature_size
+    return p
+
+
+def _parse_extent(r: PbReader) -> Extent:
+    e: Extent = Extent(0, 0)
+    while r.next():
+        if r.field == 1:
+            e.start_block = _need_varint(r)
+        elif r.field == 2:
+            e.num_blocks = _need_varint(r)
+        else:
+            r.skip()
+    return e
+
+
+def _parse_op(r: PbReader) -> InstallOp:
+    o: InstallOp = InstallOp()
+    while r.next():
+        if r.field == 1:
+            o.kind = _need_varint(r)
+        elif r.field == 2:
+            o.data_offset = _need_varint(r)
+        elif r.field == 3:
+            o.data_length = _need_varint(r)
+        elif r.field == 4:
+            _need_len(r)
+            o.src_extents.append(_parse_extent(r.sub()))
+        elif r.field == 6:
+            _need_len(r)
+            o.dst_extents.append(_parse_extent(r.sub()))
+        elif r.field == 8:
+            _need_len(r)
+            o.data_sha256 = r.bytes_()
+        elif r.field == 9:
+            _need_len(r)
+            o.src_sha256 = r.bytes_()
+        else:
+            r.skip()
+    return o
+
+
+def _parse_info(r: PbReader, size_hash: list[list[int]]) -> None:
+    while r.next():
+        if r.field == 1:
+            size_hash[0] = [_need_varint(r)]
+        elif r.field == 2:
+            _need_len(r)
+            size_hash[1] = r.bytes_()
+        else:
+            r.skip()
+
+
+def _parse_partition(r: PbReader) -> PartitionUpdate:
+    u: PartitionUpdate = PartitionUpdate()
+    while r.next():
+        if r.field == 1:
+            _need_len(r)
+            u.name = r.text()
+        elif r.field == 4:
+            _need_len(r)
+            u.filesystem_type = r.text()
+        elif r.field == 6:
+            _need_len(r)
+            a: list[list[int]] = [[0], []]
+            _parse_info(r.sub(), a)
+            u.old_size = a[0][0]
+            u.old_hash = a[1]
+        elif r.field == 7:
+            _need_len(r)
+            b: list[list[int]] = [[0], []]
+            _parse_info(r.sub(), b)
+            u.new_size = b[0][0]
+            u.new_hash = b[1]
+        elif r.field == 8:
+            _need_len(r)
+            u.ops.append(_parse_op(r.sub()))
+        elif r.field == 17:
+            _need_len(r)
+            u.version = r.text()
+        else:
+            r.skip()
+    if len(u.name) == 0:
+        raise ValueError("payload: partition without a name")
+    return u
+
+
+def _parse_group(r: PbReader) -> DynamicGroup:
+    g: DynamicGroup = DynamicGroup()
+    while r.next():
+        if r.field == 1:
+            _need_len(r)
+            g.name = r.text()
+        elif r.field == 2:
+            g.size = _need_varint(r)
+        elif r.field == 3:
+            _need_len(r)
+            g.partitions.append(r.text())
+        else:
+            r.skip()
+    return g
+
+
+def _parse_dynamic(r: PbReader, p: Payload) -> None:
+    while r.next():
+        if r.field == 1:
+            _need_len(r)
+            p.groups.append(_parse_group(r.sub()))
+        elif r.field == 2:
+            p.snapshot_enabled = _need_varint(r) != 0
+        elif r.field == 3:
+            p.vabc_enabled = _need_varint(r) != 0
+        elif r.field == 4:
+            _need_len(r)
+            p.vabc_compression = r.text()
+        else:
+            r.skip()
+
+
+def payload_parse_manifest(p: Payload, data: list[int], start: int) -> None:
+    """Parse the manifest that starts at `data[start]` (`p.manifest_size` bytes)
+    into `p`; checks the sizes of every operation against the partition."""
+    end: int = start + p.manifest_size
+    if end > len(data):
+        raise ValueError("payload: manifest is truncated")
+    r: PbReader = PbReader(data, start, end)
+    while r.next():
+        if r.field == 3:
+            p.block_size = _need_varint(r)
+        elif r.field == 4:
+            p.signatures_offset = _need_varint(r)
+        elif r.field == 5:
+            p.signatures_size = _need_varint(r)
+        elif r.field == 12:
+            p.minor_version = _need_varint(r)
+        elif r.field == 13:
+            _need_len(r)
+            p.partitions.append(_parse_partition(r.sub()))
+        elif r.field == 14:
+            p.max_timestamp = _need_varint(r)
+        elif r.field == 15:
+            _need_len(r)
+            _parse_dynamic(r.sub(), p)
+        elif r.field == 16:
+            p.partial_update = _need_varint(r) != 0
+        elif r.field == 18:
+            _need_len(r)
+            p.security_patch_level = r.text()
+        else:
+            r.skip()
+    if p.block_size <= 0 or p.block_size > 67108864 or (p.block_size & (p.block_size - 1)) != 0:
+        raise ValueError("payload: bad block size " + str(p.block_size))
+    for u in p.partitions:
+        for o in u.ops:
+            for e in o.dst_extents:
+                if e.num_blocks < 0 or e.start_block < 0 and e.start_block != -1:
+                    raise ValueError("payload: bad extent in " + u.name)
+
+
+def payload_parse(data: list[int]) -> Payload:
+    """Parse header and manifest from the start of a payload held in memory
+    (a prefix that contains the manifest is enough)."""
+    p: Payload = payload_parse_header(data)
+    payload_parse_manifest(p, data, PAYLOAD_HEADER_SIZE)
+    return p
+
+
+def payload_find(p: Payload, name: str) -> int:
+    """Index of the partition called `name`, or -1."""
+    i: int = 0
+    while i < len(p.partitions):
+        if p.partitions[i].name == name:
+            return i
+        i += 1
+    return -1
+
+
+def extents_blocks(extents: list[Extent]) -> int:
+    """Total number of blocks of a list of extents."""
+    n: int = 0
+    for e in extents:
+        n += e.num_blocks
+    return n
+
+
+def partition_size(u: PartitionUpdate, block_size: int) -> int:
+    """Size in bytes of the new image: `new_partition_info.size`, or the end of
+    the last destination extent when the manifest has none."""
+    if u.new_size > 0:
+        return u.new_size
+    top: int = 0
+    for o in u.ops:
+        for e in o.dst_extents:
+            if e.start_block >= 0 and (e.start_block + e.num_blocks) * block_size > top:
+                top = (e.start_block + e.num_blocks) * block_size
+    return top
+
+
+def payload_summary(p: Payload) -> str:
+    """Human readable listing of the payload: one line per partition."""
+    out: str = "payload v" + str(p.major) + " minor " + str(p.minor_version) + " block_size " + str(p.block_size)
+    out += " partitions " + str(len(p.partitions))
+    if p.partial_update:
+        out += " partial"
+    if p.vabc_enabled:
+        out += " vabc"
+    out += "\n"
+    for u in p.partitions:
+        out += "  " + u.name + " size " + str(partition_size(u, p.block_size)) + " ops " + str(len(u.ops))
+        if len(u.new_hash) > 0:
+            out += " sha256 " + hex_of(u.new_hash)
+        out += "\n"
+    return out
+
+
+# ---------------------------------------------------------------- operations
+
+def op_check_supported(o: InstallOp) -> None:
+    """Raise ValueError naming the operation when it cannot be executed."""
+    if not op_supported(o.kind):
+        raise ValueError("payload: operation " + op_name(o.kind) + " is not supported yet")
+
+
+def op_data_hash_ok(o: InstallOp, data: list[int]) -> bool:
+    """True when the operation has no data hash or `data` matches it."""
+    if len(o.data_sha256) == 0:
+        return True
+    h: list[int] = sha256_bytes(data)
+    if len(h) != len(o.data_sha256):
+        return False
+    i: int = 0
+    while i < len(h):
+        if h[i] != (o.data_sha256[i] & 255):
+            return False
+        i += 1
+    return True
+
+
+def op_output(o: InstallOp, data: list[int], block_size: int, verify: bool = True) -> list[int]:
+    """The bytes a REPLACE, REPLACE_BZ or REPLACE_XZ operation writes to its
+    destination extents (`data` is its blob bytes), checked against the data hash
+    and padded with zeros to the extent size. Raises ValueError on a hash
+    mismatch, corrupt data, or output larger than the destination."""
+    if o.kind != OP_REPLACE and o.kind != OP_REPLACE_BZ and o.kind != OP_REPLACE_XZ:
+        op_check_supported(o)
+        raise ValueError("payload: operation " + op_name(o.kind) + " has no data")
+    if len(data) != o.data_length:
+        raise ValueError("payload: operation data is truncated")
+    if verify and not op_data_hash_ok(o, data):
+        raise ValueError("payload: data hash mismatch")
+    out: list[int] = data
+    if o.kind == OP_REPLACE_BZ:
+        out = bzip2_decompress(data)
+    elif o.kind == OP_REPLACE_XZ:
+        out = xz_decompress(data)
+    want: int = extents_blocks(o.dst_extents) * block_size
+    if len(out) > want:
+        raise ValueError("payload: operation output is larger than its destination")
+    if len(out) < want:
+        out = out + _zeros(want - len(out))
+    return out
+
+
+def _zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(0)
+        i += 1
+    return out
+
+
+def payload_apply_op(p: Payload, o: InstallOp, image: list[int], payload_data: list[int], source: list[int], verify: bool = True) -> None:
+    """Run one operation on the in-memory partition `image` (already the final
+    size). `payload_data` is the whole payload; `source` the old image (only
+    SOURCE_COPY reads it)."""
+    bs: int = p.block_size
+    op_check_supported(o)
+    if o.kind == OP_ZERO or o.kind == OP_DISCARD:
+        for e in o.dst_extents:
+            if e.start_block < 0:
+                continue
+            _fill(image, e.start_block * bs, e.num_blocks * bs)
+        return
+    if o.kind == OP_SOURCE_COPY:
+        if len(source) == 0:
+            raise ValueError("payload: SOURCE_COPY needs a source image")
+        if extents_blocks(o.src_extents) != extents_blocks(o.dst_extents):
+            raise ValueError("payload: SOURCE_COPY extents do not match")
+        buf: list[int] = []
+        for s in o.src_extents:
+            a: int = s.start_block * bs
+            if a < 0 or a + s.num_blocks * bs > len(source):
+                raise ValueError("payload: SOURCE_COPY reads past the source image")
+            buf = buf + source[a:a + s.num_blocks * bs]
+        _scatter(image, o.dst_extents, buf, bs)
+        return
+    a2: int = p.blob_offset + o.data_offset
+    if o.data_offset < 0 or o.data_length < 0 or a2 + o.data_length > len(payload_data):
+        raise ValueError("payload: operation data lies outside the payload")
+    out: list[int] = op_output(o, payload_data[a2:a2 + o.data_length], bs, verify)
+    _scatter(image, o.dst_extents, out, bs)
+
+
+def _fill(image: list[int], start: int, n: int) -> None:
+    if start < 0 or start + n > len(image):
+        raise ValueError("payload: extent lies outside the partition")
+    i: int = 0
+    while i < n:
+        image[start + i] = 0
+        i += 1
+
+
+def _scatter(image: list[int], extents: list[Extent], buf: list[int], bs: int) -> None:
+    pos: int = 0
+    for e in extents:
+        n: int = e.num_blocks * bs
+        if e.start_block < 0:
+            pos += n
+            continue
+        a: int = e.start_block * bs
+        if a + n > len(image):
+            raise ValueError("payload: extent lies outside the partition")
+        i: int = 0
+        while i < n:
+            image[a + i] = buf[pos + i]
+            i += 1
+        pos += n
+
+
+def digest_matches(image: list[int], size: int, want: list[int]) -> bool:
+    """True when `want` is empty or SHA-256 of the first `size` bytes equals it."""
+    if len(want) == 0:
+        return True
+    h: list[int] = sha256_bytes(image[0:size])
+    if len(h) != len(want):
+        return False
+    i: int = 0
+    while i < len(h):
+        if h[i] != (want[i] & 255):
+            return False
+        i += 1
+    return True
+
+
+def payload_partition_image(p: Payload, payload_data: list[int], name: str, source: list[int] = [], verify: bool = True) -> list[int]:
+    """Build the raw image of partition `name` from a whole in-memory payload.
+    Every operation's data hash and the final partition hash are checked when
+    `verify` is true. Raises ValueError (unknown name, unsupported operation,
+    corrupt data, hash mismatch)."""
+    idx: int = payload_find(p, name)
+    if idx < 0:
+        raise ValueError("payload: no partition named " + name)
+    u: PartitionUpdate = p.partitions[idx]
+    size: int = partition_size(u, p.block_size)
+    image: list[int] = _zeros(size)
+    for o in u.ops:
+        payload_apply_op(p, o, image, payload_data, source, verify)
+    if verify and not digest_matches(image, size, u.new_hash):
+        raise ValueError("payload: partition " + name + " hash mismatch")
+    return image

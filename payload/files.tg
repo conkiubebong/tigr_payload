@@ -1,0 +1,358 @@
+"""Read and extract a `payload.bin` on disk, piece by piece.
+
+The payload may be a bare `payload.bin` or an OTA `.zip` that holds `payload.bin` stored
+(not compressed, as Android OTA zips do; ZIP64 is understood). The zip is never unpacked:
+the entry is read in place with ranges, so multi-gigabyte files work and only one operation
+(usually up to a few MiB) is in memory at a time. Windows build: uses `tigrfs_windows`.
+
+`payload_info(path)` lists the partitions. `payload_extract(path, outdir, names, progress)`
+writes `outdir\\<name>.img` for each partition (all, or the names given), checking every
+operation's data hash and the partition hash. `progress(name, done_bytes, total_bytes)`
+returns True to go on or False to cancel. Operations ZERO and DISCARD leave zeros: the
+image file is created zero-filled at its final size first.
+"""
+
+import tigrfs_windows as fs
+from payload import Payload, PartitionUpdate, InstallOp, Extent, payload_parse_header, payload_parse_manifest
+from payload import payload_find, partition_size, payload_summary, op_check_supported, op_output, op_name
+from payload import extents_blocks, op_data_hash_ok
+from payload import OP_REPLACE, OP_REPLACE_BZ, OP_REPLACE_XZ, OP_ZERO, OP_DISCARD, OP_SOURCE_COPY, PAYLOAD_HEADER_SIZE
+from payload.sha256 import Sha256
+
+PIECE: int = 1048576
+
+
+def no_progress(name: str, done: int, total: int) -> bool:
+    """Progress callback that ignores everything and never cancels."""
+    return True
+
+
+def _le(data: list[int], pos: int, n: int) -> int:
+    v: int = 0
+    i: int = n - 1
+    while i >= 0:
+        v = (v << 8) | (data[pos + i] & 255)
+        i -= 1
+    return v
+
+
+def _name_at(data: list[int], pos: int, n: int) -> str:
+    out: str = ""
+    i: int = 0
+    while i < n:
+        out += chr(data[pos + i] & 255)
+        i += 1
+    return out
+
+
+def zip_find_entry(path: str, entry: str) -> list[int]:
+    """[offset, size] of the stored entry `entry` of the zip at `path`. Raises
+    ValueError when it is missing, compressed or the zip is damaged."""
+    total: int = fs.file_size(path)
+    tail_n: int = 65557
+    if tail_n > total:
+        tail_n = total
+    tail: list[int] = fs.read_range(path, total - tail_n, tail_n)
+    e: int = len(tail) - 22
+    while e >= 0:
+        if tail[e] == 80 and tail[e + 1] == 75 and tail[e + 2] == 5 and tail[e + 3] == 6:
+            break
+        e -= 1
+    if e < 0:
+        raise ValueError("zip: end of central directory not found")
+    count: int = _le(tail, e + 10, 2)
+    cd_size: int = _le(tail, e + 12, 4)
+    cd_off: int = _le(tail, e + 16, 4)
+    if count == 65535 or cd_size == 4294967295 or cd_off == 4294967295:
+        loc: int = e - 20
+        if loc < 0 or tail[loc] != 80 or tail[loc + 1] != 75 or tail[loc + 2] != 6 or tail[loc + 3] != 7:
+            raise ValueError("zip: ZIP64 locator not found")
+        z64: int = _le(tail, loc + 8, 8)
+        rec: list[int] = fs.read_range(path, z64, 56)
+        if len(rec) < 56 or rec[0] != 80 or rec[1] != 75 or rec[2] != 6 or rec[3] != 6:
+            raise ValueError("zip: bad ZIP64 end of central directory")
+        count = _le(rec, 32, 8)
+        cd_size = _le(rec, 40, 8)
+        cd_off = _le(rec, 48, 8)
+    if cd_size < 0 or cd_off < 0 or cd_off + cd_size > total or cd_size > 268435456:
+        raise ValueError("zip: central directory is out of range")
+    cd: list[int] = fs.read_range(path, cd_off, cd_size)
+    if len(cd) != cd_size:
+        raise ValueError("zip: central directory is truncated")
+    pos: int = 0
+    n: int = 0
+    while pos + 46 <= len(cd) and n < count:
+        if cd[pos] != 80 or cd[pos + 1] != 75 or cd[pos + 2] != 1 or cd[pos + 3] != 2:
+            raise ValueError("zip: bad central directory entry")
+        method: int = _le(cd, pos + 10, 2)
+        csize: int = _le(cd, pos + 20, 4)
+        usize: int = _le(cd, pos + 24, 4)
+        nlen: int = _le(cd, pos + 28, 2)
+        xlen: int = _le(cd, pos + 30, 2)
+        clen: int = _le(cd, pos + 32, 2)
+        loff: int = _le(cd, pos + 42, 4)
+        if pos + 46 + nlen + xlen + clen > len(cd):
+            raise ValueError("zip: central directory entry is truncated")
+        name: str = _name_at(cd, pos + 46, nlen)
+        if name == entry:
+            xp: int = pos + 46 + nlen
+            xend: int = xp + xlen
+            while xp + 4 <= xend:
+                hid: int = _le(cd, xp, 2)
+                hsz: int = _le(cd, xp + 2, 2)
+                if hid == 1:
+                    q: int = xp + 4
+                    if usize == 4294967295:
+                        usize = _le(cd, q, 8)
+                        q += 8
+                    if csize == 4294967295:
+                        csize = _le(cd, q, 8)
+                        q += 8
+                    if loff == 4294967295:
+                        loff = _le(cd, q, 8)
+                        q += 8
+                xp += 4 + hsz
+            if method != 0:
+                raise ValueError("zip: " + entry + " is compressed (method " + str(method) + "); only stored entries are supported")
+            lh: list[int] = fs.read_range(path, loff, 30)
+            if len(lh) < 30 or lh[0] != 80 or lh[1] != 75 or lh[2] != 3 or lh[3] != 4:
+                raise ValueError("zip: bad local header")
+            start: int = loff + 30 + _le(lh, 26, 2) + _le(lh, 28, 2)
+            if start + usize > total:
+                raise ValueError("zip: entry data is truncated")
+            return [start, usize]
+        pos += 46 + nlen + xlen + clen
+        n += 1
+    raise ValueError("zip: no entry named " + entry)
+
+
+class PayloadFile:
+    """An opened payload: its path, the offset of the payload inside the file
+    (non-zero for a zip), and the parsed `Payload`."""
+    path: str
+    base: int
+    size: int
+    info: Payload
+
+    def __init__(self, path: str, base: int, size: int, info: Payload) -> None:
+        self.path = path
+        self.base = base
+        self.size = size
+        self.info = info
+
+
+def payload_open(path: str) -> PayloadFile:
+    """Open `path` (a payload.bin or an OTA zip) and parse header and manifest.
+    Raises ValueError; FsError when the file cannot be read."""
+    head: list[int] = fs.read_range(path, 0, 4)
+    base: int = 0
+    size: int = fs.file_size(path)
+    if len(head) == 4 and head[0] == 80 and head[1] == 75:
+        loc: list[int] = zip_find_entry(path, "payload.bin")
+        base = loc[0]
+        size = loc[1]
+    hdr: list[int] = fs.read_range(path, base, PAYLOAD_HEADER_SIZE)
+    p: Payload = payload_parse_header(hdr)
+    if PAYLOAD_HEADER_SIZE + p.manifest_size > size:
+        raise ValueError("payload: manifest is truncated")
+    man: list[int] = fs.read_range(path, base + PAYLOAD_HEADER_SIZE, p.manifest_size)
+    if len(man) != p.manifest_size:
+        raise ValueError("payload: manifest is truncated")
+    payload_parse_manifest(p, man, 0)
+    return PayloadFile(path, base, size, p)
+
+
+def payload_info(path: str) -> Payload:
+    """The parsed header and manifest of `path`: partitions with name, size, hash
+    and operations (see `payload_summary` for a text listing)."""
+    return payload_open(path).info
+
+
+def payload_info_text(path: str) -> str:
+    """Text listing of the partitions of `path`."""
+    return payload_summary(payload_info(path))
+
+
+class _Out:
+    """Writes a stream of bytes over a list of destination extents."""
+    dst: str
+    extents: list[Extent]
+    bs: int
+    idx: int
+    used: int
+
+    def __init__(self, dst: str, extents: list[Extent], bs: int) -> None:
+        self.dst = dst
+        self.extents = extents
+        self.bs = bs
+        self.idx = 0
+        self.used = 0
+
+    def put(self, data: list[int]) -> None:
+        pos: int = 0
+        n: int = len(data)
+        while pos < n:
+            if self.idx >= len(self.extents):
+                raise ValueError("payload: operation data is larger than its destination")
+            e: Extent = self.extents[self.idx]
+            room: int = e.num_blocks * self.bs - self.used
+            if room == 0:
+                self.idx += 1
+                self.used = 0
+                continue
+            take: int = n - pos
+            if take > room:
+                take = room
+            if e.start_block >= 0:
+                if take == n:
+                    fs.write_range(self.dst, e.start_block * self.bs + self.used, data)
+                else:
+                    fs.write_range(self.dst, e.start_block * self.bs + self.used, data[pos:pos + take])
+            self.used += take
+            pos += take
+
+
+def _read_exact(path: str, off: int, n: int, what: str) -> list[int]:
+    d: list[int] = fs.read_range(path, off, n)
+    if len(d) != n:
+        raise ValueError("payload: " + what + " is truncated")
+    return d
+
+
+def _run_op(pf: PayloadFile, o: InstallOp, dst: str, src_path: str, verify: bool) -> None:
+    p: Payload = pf.info
+    bs: int = p.block_size
+    op_check_supported(o)
+    if o.kind == OP_ZERO or o.kind == OP_DISCARD:
+        return
+    if o.kind == OP_SOURCE_COPY:
+        if len(src_path) == 0:
+            raise ValueError("payload: SOURCE_COPY needs a source image")
+        if extents_blocks(o.src_extents) != extents_blocks(o.dst_extents):
+            raise ValueError("payload: SOURCE_COPY extents do not match")
+        w: _Out = _Out(dst, o.dst_extents, bs)
+        for s in o.src_extents:
+            a: int = s.start_block * bs
+            n: int = s.num_blocks * bs
+            done: int = 0
+            while done < n:
+                want: int = n - done
+                if want > PIECE:
+                    want = PIECE
+                w.put(_read_exact(src_path, a + done, want, "source image"))
+                done += want
+        return
+    if o.data_offset < 0 or o.data_length < 0 or p.blob_offset + o.data_offset + o.data_length > pf.size:
+        raise ValueError("payload: operation data lies outside the payload")
+    at: int = pf.base + p.blob_offset + o.data_offset
+    if o.kind == OP_REPLACE:
+        w2: _Out = _Out(dst, o.dst_extents, bs)
+        hasher: Sha256 = Sha256()
+        done2: int = 0
+        while done2 < o.data_length:
+            want2: int = o.data_length - done2
+            if want2 > PIECE:
+                want2 = PIECE
+            piece: list[int] = _read_exact(pf.path, at + done2, want2, "operation data")
+            if verify and len(o.data_sha256) > 0:
+                hasher.update(piece)
+            w2.put(piece)
+            done2 += want2
+        if verify and len(o.data_sha256) > 0:
+            h: list[int] = hasher.digest()
+            k: int = 0
+            while k < len(h):
+                if h[k] != (o.data_sha256[k] & 255) or len(h) != len(o.data_sha256):
+                    raise ValueError("payload: data hash mismatch")
+                k += 1
+        return
+    data: list[int] = _read_exact(pf.path, at, o.data_length, "operation data")
+    out: list[int] = op_output(o, data, bs, verify)
+    w3: _Out = _Out(dst, o.dst_extents, bs)
+    w3.put(out)
+
+
+def _hash_file(path: str, size: int) -> list[int]:
+    s: Sha256 = Sha256()
+    done: int = 0
+    while done < size:
+        want: int = size - done
+        if want > PIECE:
+            want = PIECE
+        s.update(_read_exact(path, done, want, "image"))
+        done += want
+    return s.digest()
+
+
+def payload_extract_partition(pf: PayloadFile, index: int, dst: str, progress: Callable[[str, int, int], bool] = no_progress, verify: bool = True, src_path: str = "") -> bool:
+    """Write partition number `index` to the file `dst` (replaced). Returns False
+    when `progress` cancelled (the partial file is removed). Raises ValueError for
+    unsupported operations, bad data or a hash mismatch."""
+    p: Payload = pf.info
+    u: PartitionUpdate = p.partitions[index]
+    size: int = partition_size(u, p.block_size)
+    fs.write_file(dst, [])
+    fs.truncate(dst, size)
+    total_ops: int = len(u.ops)
+    done_bytes: int = 0
+    if not progress(u.name, 0, size):
+        fs.remove_all(dst)
+        return False
+    for o in u.ops:
+        _run_op(pf, o, dst, src_path, verify)
+        done_bytes += extents_blocks(o.dst_extents) * p.block_size
+        if done_bytes > size:
+            done_bytes = size
+        if not progress(u.name, done_bytes, size):
+            fs.remove_all(dst)
+            return False
+    if verify and len(u.new_hash) > 0:
+        h: list[int] = _hash_file(dst, size)
+        ok: bool = len(h) == len(u.new_hash)
+        k: int = 0
+        while ok and k < len(h):
+            if h[k] != (u.new_hash[k] & 255):
+                ok = False
+            k += 1
+        if not ok:
+            raise ValueError("payload: partition " + u.name + " hash mismatch")
+    return True
+
+
+def _safe_name(name: str) -> None:
+    """Refuse partition names that would leave the output folder."""
+    if name == "." or name == ".." or name.find("/") >= 0 or name.find("\\") >= 0 or name.find(":") >= 0:
+        raise ValueError("payload: unsafe partition name '" + name + "'")
+
+
+def payload_extract(path: str, outdir: str, names: list[str] = [], progress: Callable[[str, int, int], bool] = no_progress, verify: bool = True, source_dir: str = "") -> int:
+    """Extract partitions of `path` (payload.bin or OTA zip) to `outdir\\<name>.img`.
+    `names` picks partitions (empty: all); an unknown name raises ValueError. With
+    `source_dir`, SOURCE_COPY operations read `<source_dir>\\<name>.img`. Returns the
+    number of partitions written (fewer when `progress` cancelled)."""
+    pf: PayloadFile = payload_open(path)
+    for pu in pf.info.partitions:
+        _safe_name(pu.name)
+    todo: list[int] = []
+    if len(names) == 0:
+        i: int = 0
+        while i < len(pf.info.partitions):
+            todo.append(i)
+            i += 1
+    else:
+        for n in names:
+            idx: int = payload_find(pf.info, n)
+            if idx < 0:
+                raise ValueError("payload: no partition named " + n)
+            todo.append(idx)
+    fs.create_dir_all(outdir)
+    count: int = 0
+    for j in todo:
+        u: PartitionUpdate = pf.info.partitions[j]
+        src: str = ""
+        if len(source_dir) > 0:
+            src = fs.path_join(source_dir, u.name + ".img")
+        if not payload_extract_partition(pf, j, fs.path_join(outdir, u.name + ".img"), progress, verify, src):
+            return count
+        count += 1
+    return count
